@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     database_url: str = "sqlite+pysqlite:///./fraud.db"
     kafka_bootstrap_servers: str = "localhost:19092"
+    kafka_fetch_wait_ms: int = Field(default=500, ge=0, le=300000)
     model_path: str = "artifacts/models/champion.joblib"
     mlflow_tracking_uri: str = "http://localhost:5000"
     fraud_review_threshold: float = Field(default=0.40, ge=0, le=1)

@@ -1,122 +1,101 @@
-from __future__ import annotations
+"""Measure the scorer and transactional outbox from publish to prediction receipt."""
 
-import argparse
 import json
 import time
-from datetime import UTC, datetime
 from pathlib import Path
-from statistics import mean
-from uuid import uuid4
 
-import numpy as np
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, TopicPartition
+from confluent_kafka.admin import AdminClient, NewTopic
 
-from fraud_detection.streaming import build_producer, publish_json
+from apps.simulator.main import TransactionSimulator
+from fraud_detection.streaming import build_producer
 
-
-def transaction(identifier: str) -> dict[str, object]:
-    return {
-        "schema_version": "1.0",
-        "transaction_id": identifier,
-        "user_id": f"benchmark-user-{identifier[-6:]}",
-        "merchant_id": "benchmark-merchant",
-        "timestamp": datetime.now(UTC).isoformat(),
-        "amount": 99.95,
-        "currency": "USD",
-        "merchant_category": "grocery",
-        "country": "US",
-        "device_id": f"benchmark-device-{identifier[-6:]}",
-        "ip_address": "192.0.2.30",
-        "channel": "web",
-    }
+PREDICTIONS = "fraud_predictions.v1"
 
 
-def percentile(samples: list[float], value: float) -> float:
-    return float(np.percentile(np.asarray(samples), value)) if samples else 0.0
-
-
-def run(rate: int, warmup_seconds: int, measure_seconds: int, bootstrap: str) -> dict[str, object]:
-    producer = build_producer(bootstrap)
-    group_id = f"stream-benchmark-{uuid4().hex}"
+def subscribe(bootstrap, run_id):
+    # Resolve numeric end offsets before publishing. A lazy "latest" subscription can
+    # skip early responses while the consumer group is still rebalancing.
+    client = AdminClient({"bootstrap.servers": bootstrap})
+    topics = client.list_topics(timeout=10).topics
+    if PREDICTIONS not in topics:
+        client.create_topics([NewTopic(PREDICTIONS, 1, 1)])[PREDICTIONS].result(timeout=10)
+    partitions = client.list_topics(PREDICTIONS, timeout=10).topics[PREDICTIONS].partitions
+    if not partitions:
+        raise RuntimeError("Prediction topic has no partitions")
     consumer = Consumer(
-        {
-            "bootstrap.servers": bootstrap,
-            "group.id": group_id,
-            "auto.offset.reset": "latest",
-            "enable.auto.commit": False,
-        }
+        {"bootstrap.servers": bootstrap, "group.id": run_id, "enable.auto.commit": False}
     )
-    consumer.subscribe(["fraud_predictions.v1"])
-    consumer.poll(1.0)
-    sent: dict[str, float] = {}
-    measured_ids: set[str] = set()
-    latencies_ms: list[float] = []
+    offsets = []
+    for number in partitions:
+        part = TopicPartition(PREDICTIONS, number)
+        _, part.offset = consumer.get_watermark_offsets(part, timeout=10)
+        offsets.append(part)
+    consumer.assign(offsets)
+    return consumer
+
+
+def run(path: Path, args, rate, run_id):
+    producer = build_producer(args.bootstrap)
+    simulator = TransactionSimulator(args.seed)
+    consumer = subscribe(args.bootstrap, run_id)
+    pending = set()
     start = time.perf_counter()
-    measure_start = start + warmup_seconds
-    finish_sending = measure_start + measure_seconds
-    interval = 1 / rate
-    next_send = start
-    try:
-        while time.perf_counter() < finish_sending:
-            now = time.perf_counter()
-            if now >= next_send:
-                identifier = f"stream-benchmark-{uuid4().hex}"
-                publish_json(producer, "transactions.v1", identifier, transaction(identifier))
-                sent[identifier] = now
-                if now >= measure_start:
-                    measured_ids.add(identifier)
-                next_send += interval
-            message = consumer.poll(0)
-            if message is not None and message.error() is None and message.key() is not None:
-                identifier = message.key().decode()
-                if identifier in measured_ids and identifier in sent:
-                    latencies_ms.append((time.perf_counter() - sent.pop(identifier)) * 1000)
-            if now < next_send:
-                time.sleep(min(next_send - now, 0.002))
-        producer.flush(30)
-        drain_deadline = time.perf_counter() + 60
-        while len(latencies_ms) < len(measured_ids) and time.perf_counter() < drain_deadline:
-            message = consumer.poll(0.1)
-            if message is None or message.error() is not None or message.key() is None:
-                continue
-            identifier = message.key().decode()
-            if identifier in measured_ids and identifier in sent:
-                latencies_ms.append((time.perf_counter() - sent.pop(identifier)) * 1000)
-    finally:
-        consumer.close()
-        producer.flush(10)
-    received = len(latencies_ms)
-    expected = len(measured_ids)
-    return {
-        "rate_events_per_second": rate,
-        "warmup_seconds": warmup_seconds,
-        "measurement_seconds": measure_seconds,
-        "sent": expected,
-        "received": received,
-        "delivery_ratio": received / expected if expected else 0,
-        "throughput_events_per_second": received / measure_seconds,
-        "latency_ms": {
-            "average": mean(latencies_ms) if latencies_ms else 0,
-            "p50": percentile(latencies_ms, 50),
-            "p95": percentile(latencies_ms, 95),
-            "p99": percentile(latencies_ms, 99),
-            "maximum": max(latencies_ms, default=0),
-        },
-    }
+    finish = args.warmup + args.measure
+    with (path / "events.jsonl").open("w", encoding="utf8") as log:
 
+        def record(kind, key, **fields):
+            log.write(
+                json.dumps(dict(kind=kind, id=key, t=time.perf_counter() - start, **fields)) + "\n"
+            )
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--rate", type=int, choices=[10, 50, 100], required=True)
-    parser.add_argument("--warmup-seconds", type=int, default=120)
-    parser.add_argument("--measure-seconds", type=int, default=300)
-    parser.add_argument("--bootstrap", default="localhost:19092")
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    result = run(args.rate, args.warmup_seconds, args.measure_seconds, args.bootstrap)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        def delivered(error, msg):
+            if error:
+                record("failed", msg.key().decode(), error=str(error))
 
+        def receive(timeout):
+            message = consumer.poll(timeout)
+            if message is None:
+                return
+            if message.error():
+                raise RuntimeError(str(message.error()))
+            key = (message.key() or b"").decode()
+            if key.startswith(run_id + "-"):
+                payload = json.loads(message.value())
+                if payload["transaction_id"] != key:
+                    raise ValueError("Prediction key mismatch")
+                record("received", key, model=payload["model_version"])
+                pending.discard(key)
 
-if __name__ == "__main__":
-    main()
+        try:
+            record("start", run_id, epoch=time.time())
+            index = 0
+            while (elapsed := time.perf_counter() - start) < finish:
+                delay = index / rate - elapsed
+                if delay <= 0:
+                    event, _ = simulator.next()
+                    key = f"{run_id}-{index}"
+                    event.transaction_id = key
+                    event.user_id = f"{run_id}-{event.user_id}"
+                    pending.add(key)
+                    record("sent", key)
+                    producer.produce(
+                        "transactions.v1",
+                        event.model_dump_json().encode(),
+                        key.encode(),
+                        on_delivery=delivered,
+                    )
+                    producer.poll(0)
+                    index += 1
+                receive(max(0, min(delay, 0.01)))
+            deadline = time.perf_counter() + 60
+            if producer.flush(10):
+                raise RuntimeError("Producer did not flush")
+            # Keep observing duplicates for two seconds after the last outstanding ID.
+            while pending and time.perf_counter() < deadline:
+                receive(0.1)
+            quiet = time.perf_counter() + 2
+            while time.perf_counter() < quiet:
+                receive(0.1)
+        finally:
+            consumer.close()

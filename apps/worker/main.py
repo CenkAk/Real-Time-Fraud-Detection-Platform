@@ -5,7 +5,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
-from prometheus_client import start_http_server
+from prometheus_client import Info, start_http_server
 from sqlalchemy import func, select
 
 from fraud_detection.config import get_settings
@@ -68,6 +68,9 @@ def run() -> None:
     start_http_server(9101)
     _, factory = create_session_factory(settings.database_url)
     model = load_model(settings.model_path)
+    Info("fraud_scorer", "Active streaming scorer").info(
+        {"version": model.version, "fetch_wait_ms": str(settings.kafka_fetch_wait_ms)}
+    )
     decisions = DecisionEngine(
         review_threshold=(
             model.review_threshold
@@ -85,6 +88,7 @@ def run() -> None:
         {
             "bootstrap.servers": settings.kafka_bootstrap_servers,
             "group.id": "fraud-scorers-v1",
+            "fetch.wait.max.ms": settings.kafka_fetch_wait_ms,
             "auto.offset.reset": "earliest",
             "enable.auto.commit": False,
         }
