@@ -4,7 +4,7 @@ from time import perf_counter
 
 from fraud_detection.decision import DecisionEngine
 from fraud_detection.domain import Prediction, Transaction
-from fraud_detection.features import HistoryProvider, calculate_features
+from fraud_detection.features import HISTORY_DAYS, HistoryProvider, calculate_features
 from fraud_detection.model import ProbabilityModel
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ class ScoringService:
 
     def score_with_features(self, transaction: Transaction) -> ScoringResult:
         started = perf_counter()
-        history = self.history.prior_transactions(transaction, days=30)
+        history = self.history.prior_transactions(transaction, days=HISTORY_DAYS)
         features = calculate_features(transaction, history).values
         logger.info(
             "features_generated",

@@ -86,3 +86,30 @@ def test_final_artifact_contains_lineage_contract_and_no_auto_promotion(
     )
     assert artifact["dataset_fingerprint"] == report["dataset_fingerprint"]
     assert artifact["thresholds"]["review"] < artifact["thresholds"]["block"]
+
+
+def test_extended_contract_loads_for_online_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fraud_detection.model import load_model
+    from pipelines.training.contract import EXTENDED_COLUMNS
+
+    monkeypatch.setenv("MLFLOW_TRACKING_DISABLED", "true")
+    data = tmp_path / "extended.parquet"
+    path = tmp_path / "extended.joblib"
+    frame = synthetic_frame()
+    frame.to_parquet(data)
+    with pytest.raises(ValueError, match="missing columns"):
+        train(data, path, tmp_path / "report.json", 1, feature_set="extended")
+    frame["transactions_last_1m"] = 0
+    frame["amount_last_1h"] = frame.amount.shift(1).fillna(0)
+    frame["unique_merchants_last_24h"] = frame.transactions_last_24h.clip(upper=10)
+    frame.to_parquet(data)
+    report = train(data, path, tmp_path / "report.json", 1, feature_set="extended")
+    artifact = joblib.load(path)
+    assert artifact["feature_contract"]["schema_version"] == "2.0"
+    assert artifact["feature_columns"] == EXTENDED_COLUMNS
+    model = load_model(str(path))
+    assert model.version == report["model_version"]
+    row = frame[EXTENDED_COLUMNS].iloc[0].to_dict()
+    assert 0 <= model.predict_probability(row) <= 1

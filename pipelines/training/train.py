@@ -27,21 +27,10 @@ from sklearn.metrics import (
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+from pipelines.training.contract import FEATURE_COLUMNS as FEATURE_COLUMNS
+from pipelines.training.contract import FEATURE_SETS
 from pipelines.training.tracking import MlflowTracker
 from pipelines.training.tuning import tune_tree_models
-
-FEATURE_COLUMNS = [
-    "amount",
-    "hour",
-    "weekday",
-    "user_average_amount",
-    "user_median_amount",
-    "amount_vs_user_average",
-    "transactions_last_5m",
-    "transactions_last_1h",
-    "transactions_last_24h",
-    "new_merchant",
-]
 
 
 @dataclass(frozen=True)
@@ -77,8 +66,11 @@ def optimize_thresholds(
     config: CostConfig,
 ) -> tuple[float, float, float]:
     best = (0.40, 0.70, float("inf"))
-    for review in np.arange(0.05, 0.81, 0.05):
-        for block in np.arange(review + 0.05, 0.96, 0.05):
+    # Compare exactly the thresholds written to the artifact, including tied scores.
+    for review_step in range(1, 17):
+        review = review_step / 20
+        for block_step in range(review_step + 1, 20):
+            block = block_step / 20
             review_rate = ((probabilities >= review) & (probabilities < block)).mean()
             if review_rate > config.max_review_rate:
                 continue
@@ -137,8 +129,17 @@ def candidate_models(labels: pd.Series) -> dict[str, Any]:
     return candidates
 
 
-def chronological_slices(size: int) -> dict[str, slice]:
+def chronological_slices(timestamps: pd.Series) -> dict[str, slice]:
+    """Move boundaries to the first row of a timestamp group to avoid leakage."""
+    if timestamps.isna().any() or not timestamps.is_monotonic_increasing:
+        raise ValueError("Expected valid chronological timestamps")
+    size = len(timestamps)
     boundaries = [0, int(size * 0.50), int(size * 0.65), int(size * 0.75), int(size * 0.85), size]
+    for i in range(1, len(boundaries) - 1):
+        if size:
+            boundaries[i] = int(timestamps.searchsorted(timestamps.iloc[boundaries[i]]))
+    if any(left >= right for left, right in zip(boundaries, boundaries[1:], strict=False)):
+        raise ValueError("Insufficient distinct timestamps for five chronological splits")
     names = ["train", "selection", "calibration", "threshold", "test"]
     return {
         name: slice(boundaries[index], boundaries[index + 1]) for index, name in enumerate(names)
@@ -182,21 +183,31 @@ def train(
     artifact_path: Path,
     report_path: Path,
     tuning_trials: int = 20,
+    *,
+    feature_set: str = "baseline",
 ) -> dict[str, object]:
-    frame = pd.read_parquet(data_path).sort_values("timestamp").reset_index(drop=True)
-    missing = set(FEATURE_COLUMNS + ["is_fraud", "amount"]) - set(frame.columns)
+    if feature_set not in FEATURE_SETS:
+        raise ValueError(f"Unknown feature set: {feature_set}")
+    columns = FEATURE_SETS[feature_set]
+    frame = pd.read_parquet(data_path)
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+    frame = frame.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    missing = set(columns + ["is_fraud", "amount"]) - set(frame.columns)
     if missing:
         raise ValueError(f"training data missing columns: {sorted(missing)}")
-    if frame[FEATURE_COLUMNS].isna().any().any():
+    if frame[columns].isna().any().any():
         raise ValueError("model features contain NaN values")
-    splits = chronological_slices(len(frame))
-    x, y = frame[FEATURE_COLUMNS], frame["is_fraud"].astype(int)
+    splits = chronological_slices(frame["timestamp"])
+    x, y = frame[columns], frame["is_fraud"].astype(int)
+    for name, section in splits.items():
+        if name != "test" and set(y.iloc[section].unique()) != {0, 1}:
+            raise ValueError(f"{name} split must contain both classes")
     costs = CostConfig()
-    fingerprint = hashlib.sha256(
-        pd.util.hash_pandas_object(frame, index=True).values
-    ).hexdigest()
+    fingerprint = hashlib.sha256(pd.util.hash_pandas_object(frame, index=True).values).hexdigest()
     git_sha, git_dirty = git_metadata()
     version = f"{datetime.now(UTC):%Y%m%d%H%M%S}-{fingerprint[:12]}"
+    if feature_set != "baseline":
+        version += f"-{feature_set}"
     tracker = MlflowTracker(
         os.getenv("MLFLOW_TRACKING_URI", "mlruns"),
         {
@@ -204,6 +215,7 @@ def train(
             "git_sha": git_sha,
             "git_dirty": git_dirty,
             "training_rows": len(frame),
+            "feature_set": feature_set,
         },
     )
     comparisons: dict[str, dict[str, float]] = {}
@@ -292,10 +304,10 @@ def train(
             threshold_probability,
             costs,
         )
+        if set(y.iloc[splits["test"]].unique()) != {0, 1}:
+            raise ValueError("test split must contain both classes")
         test_probability = calibrated.predict_proba(x.iloc[splits["test"]])[:, 1]
-        test_metrics = metrics(
-            y.iloc[splits["test"]].to_numpy(), test_probability, block_threshold
-        )
+        test_metrics = metrics(y.iloc[splits["test"]].to_numpy(), test_probability, block_threshold)
         test_cost = expected_cost(
             y.iloc[splits["test"]].to_numpy(),
             frame.iloc[splits["test"]]["amount"].to_numpy(),
@@ -308,10 +320,10 @@ def train(
             min(2000, len(frame.iloc[splits["calibration"]])), random_state=42
         )
         feature_contract: dict[str, object] = {
-            "schema_version": "1.0",
+            "schema_version": "1.0" if feature_set == "baseline" else "2.0",
             "features": [
                 {"name": column, "dtype": str(frame[column].dtype), "required": True}
-                for column in FEATURE_COLUMNS
+                for column in columns
             ],
             "target": {"name": "is_fraud", "dtype": str(frame["is_fraud"].dtype)},
         }
@@ -326,9 +338,7 @@ def train(
             "amount": reference_sample["amount"].tolist(),
             "country": reference_sample["country"].astype(str).tolist(),
             "velocity": reference_sample["transactions_last_1h"].tolist(),
-            "fraud_probability": calibrated.predict_proba(
-                reference_sample[FEATURE_COLUMNS]
-            )[:, 1].tolist(),
+            "fraud_probability": calibrated.predict_proba(reference_sample[columns])[:, 1].tolist(),
         }
         for categorical in ("merchant_category", "channel"):
             if categorical in reference_sample:
@@ -338,7 +348,7 @@ def train(
         payload = {
             "model": calibrated,
             "version": version,
-            "feature_columns": FEATURE_COLUMNS,
+            "feature_columns": columns,
             "feature_contract": feature_contract,
             "review_threshold": review_threshold,
             "block_threshold": block_threshold,
@@ -408,8 +418,14 @@ def main() -> None:
         "--report", type=Path, default=Path("artifacts/challenger_model_report.json")
     )
     parser.add_argument("--trials", type=int, default=20)
+    parser.add_argument("--feature-set", choices=FEATURE_SETS, default="baseline")
     args = parser.parse_args()
-    print(json.dumps(train(args.data, args.artifact, args.report, args.trials), indent=2))
+    print(
+        json.dumps(
+            train(args.data, args.artifact, args.report, args.trials, feature_set=args.feature_set),
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

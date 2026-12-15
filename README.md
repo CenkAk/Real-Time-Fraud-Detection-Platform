@@ -321,6 +321,89 @@ the full matrix. Both platforms use native Locust and the broker's published lis
   Keep smoke results separate from the matrix and inspect errors, lag and missed sends
   before interpreting any latency percentiles.
 
+## Phase 8A — Point-in-time training features
+
+Rebuild the demo from the repository root with the Python environment active.
+Keep the Phase 7A Parquet file and registered model for historical comparisons.
+
+```bash
+python -m pipelines.training.data --profile demo --output data/processed/phase8-demo.parquet
+python -m pytest tests/test_feature_parity.py tests/test_training_lifecycle.py
+```
+
+The training materializer replays each user's transactions through the live feature
+calculator using the half-open UTC interval `[timestamp - 30 days, timestamp)`.
+Chronological split boundaries move to the beginning of a timestamp group. Rebuild
+both feature sets from the same source before comparing models.
+
+The training CLI defaults to `--feature-set baseline` (10 columns, schema 1.0).
+Opt in with `--feature-set extended` (schema 2.0) to include one-minute transaction
+count, one-hour amount sum and distinct merchants in the last 24 hours. Both sets
+exclude synthetic country and device signals. Use distinct artifact and report paths
+and a separate MLflow store for experiments because training updates the challenger alias.
+
+## Phase 8B — Offline comparison (FD-803 through FD-805)
+
+Start in the repository root with the ML and development extras installed and the Phase 8A
+demo Parquet file rebuilt. Use a new output directory for each experiment. The example
+assumes the standard cached Handbook archive in `data/raw`. Run the full profile only
+after the demo verifier succeeds.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 LOKY_MAX_CPU_COUNT=4
+export MPLCONFIGDIR=/tmp/mpl8 XDG_CACHE_HOME=/tmp/phase8-cache
+python -m pipelines.training.compare --profile smoke
+python -m pipelines.training.compare --profile demo --output artifacts/phase8/demo
+python -m scripts.verify_phase8 artifacts/phase8/demo
+python -m pipelines.training.data --profile full --output data/processed/phase8-full.parquet
+python -m pipelines.training.compare --profile full --output artifacts/phase8/full
+python -m scripts.verify_phase8 artifacts/phase8/full
+```
+
+Each run uses seed 42 and an isolated MLflow SQLite store at `mlruns/phase8.db`.
+Smoke uses the demo data with one trial per tree family. Demo runs 10 per family
+and full runs 20. Use `--trials N` or `--calibration sigmoid` for targeted experiments.
+The comparison profile searches 50–150 trees with a 10–40% bootstrap fraction per
+Random Forest tree and 100–300 rounds for XGBoost. The original training CLI retains
+its search ranges. The comparison fits on the entire training partition, with the
+existing class balancing, undersampling and SMOTE strategies for logistic regression.
+
+1. Tune trees using the 13-feature training split and rank by selection-period cost
+   with average precision as tie-breaker. Reuse those hyperparameters for both
+   feature sets to compare inputs under matched settings.
+2. Refit all five families through the end of selection. Freeze each fitted estimator,
+   fit sigmoid and isotonic calibrators on the next 10%, and keep raw scores as a control.
+3. On the threshold partition, use the existing 0.05 grid and a 5% manual-review cap.
+   Report cost, block-only recall, precision, average precision (PR-AUC), Brier score,
+   log loss and expected calibration error (ECE, 10 equal-width bins weighted by count).
+   These are tuning estimates on the same rows used to choose thresholds. They exclude
+   business-rule escalations. The final 15% remains reserved for later evaluation.
+4. Archive the output directory with the source revision. The manifest records input
+   hashes, split boundaries, source hashes, versions and MLflow run ID. CSV and JSON
+   reports, a reliability plot, threshold probabilities and ten joblib bundles are
+   retained locally. Bundles contain three estimator variants by default. They are
+   offline comparison files and cannot be used directly as the API's MODEL_PATH.
+   Use the verifier only on trusted local artifacts. It checks MLflow completion,
+   model hashes, a prediction sample and all threshold costs and review rates.
+
+### Recorded Phase 8B validation results
+
+[All 60 comparisons](artifacts/phase8_comparison.csv) and [run settings, selected
+parameters and file hashes](artifacts/phase8_runs.json) cover 249,992 demo and 1,754,113
+full transactions. The demo used 24,999 threshold rows. The following results use the
+175,412 full-profile threshold rows. Costs are simulated units. Compare within a profile.
+
+| Model | Inputs | Calibration | Cost | Block recall | Review rate | PR-AUC | Brier |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Random Forest reference | 10 | Sigmoid | 63,731.82 | 29.92% | 0.0103% | 0.3335 | 0.006431 |
+| XGBoost | 13 | Raw | 61,894.69 | 30.74% | 0.1345% | 0.3394 | 0.133868 |
+| Random Forest | 10 | Isotonic | 61,895.58 | 30.36% | 0.0393% | 0.3268 | 0.006277 |
+
+Raw XGBoost had the lowest grid cost. Isotonic Random Forest was within one cost unit
+and had the lowest Brier score. Its PR-AUC fell by 0.0067 against the refitted sigmoid
+reference. The same rows served for threshold tuning and comparison, so these differences
+require independent validation. No final test evaluation or alias change took place.
+
 ## Repository map
 
 ```text

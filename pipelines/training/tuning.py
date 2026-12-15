@@ -40,6 +40,8 @@ def tune_tree_models(
     trials: int,
     evaluate: Callable[[NDArray[np.float64]], dict[str, float]],
     log_trial: TrialLogger,
+    *,
+    comparison: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, object]]]:
     if trials < 1:
         raise ValueError("trials must be at least 1")
@@ -69,7 +71,8 @@ def tune_tree_models(
         best = min(completed, key=lambda trial: (trial.values[0], -trial.values[1]))
         # FrozenTrial implements the same suggest API by replaying stored parameters.
         best_model, best_params = objective_factory(cast(optuna.Trial, best))
-        best_model.fit(x_train, y_train)
+        if not comparison:  # The comparison refits both feature sets through selection.
+            best_model.fit(x_train, y_train)
         models[name] = best_model
         summaries[name] = {
             "best_trial": best.number,
@@ -81,16 +84,22 @@ def tune_tree_models(
 
     def random_forest_factory(trial: optuna.Trial) -> tuple[Any, dict[str, object]]:
         params: dict[str, object] = {
-            "n_estimators": trial.suggest_int("n_estimators", 150, 500, step=50),
+            "n_estimators": trial.suggest_int(
+                "n_estimators", 50 if comparison else 150, 150 if comparison else 500, step=50
+            ),
             "max_depth": trial.suggest_int("max_depth", 6, 20),
             "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 12),
             "max_features": trial.suggest_categorical("max_features", ["sqrt", "log2", 0.7]),
         }
+        if comparison:
+            params["max_samples"] = trial.suggest_float("max_samples", 0.1, 0.4)
         return _random_forest(params), params
 
     def xgboost_factory(trial: optuna.Trial) -> tuple[Any, dict[str, object]]:
         params: dict[str, object] = {
-            "n_estimators": trial.suggest_int("n_estimators", 200, 600, step=50),
+            "n_estimators": trial.suggest_int(
+                "n_estimators", 100 if comparison else 200, 300 if comparison else 600, step=50
+            ),
             "max_depth": trial.suggest_int("max_depth", 3, 10),
             "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
             "subsample": trial.suggest_float("subsample", 0.6, 1.0),

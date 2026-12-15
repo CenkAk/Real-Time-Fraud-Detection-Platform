@@ -9,6 +9,8 @@ from typing import Protocol
 
 from fraud_detection.domain import Transaction
 
+HISTORY_DAYS = 30
+
 
 class HistoryProvider(Protocol):
     def prior_transactions(self, transaction: Transaction, days: int) -> Sequence[Transaction]: ...
@@ -105,7 +107,9 @@ class InMemoryHistory:
         if all(item.transaction_id != transaction.transaction_id for item in self._transactions):
             self._transactions.append(transaction)
 
-    def prior_transactions(self, transaction: Transaction, days: int = 30) -> list[Transaction]:
+    def prior_transactions(
+        self, transaction: Transaction, days: int = HISTORY_DAYS
+    ) -> list[Transaction]:
         boundary = transaction.timestamp - timedelta(days=days)
         return [
             item

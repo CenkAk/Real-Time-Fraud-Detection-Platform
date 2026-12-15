@@ -5,10 +5,16 @@ import hashlib
 import json
 import urllib.request
 import zipfile
+from collections import deque
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from fraud_detection.domain import Transaction
+from fraud_detection.features import HISTORY_DAYS, calculate_features
+from pipelines.training.contract import EXTENDED_COLUMNS
 
 DATASET_URL = (
     "https://github.com/Fraud-Detection-Handbook/simulated-data-raw/archive/refs/heads/main.zip"
@@ -105,43 +111,43 @@ def enrich(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def materialize_features(frame: pd.DataFrame) -> pd.DataFrame:
-    frame = frame.sort_values("timestamp").copy()
-    grouped = frame.groupby("user_id", sort=False)
-    frame["user_average_amount"] = grouped["amount"].transform(
-        lambda values: values.expanding().mean().shift(1)
-    )
-    frame["user_median_amount"] = grouped["amount"].transform(
-        lambda values: values.expanding().median().shift(1)
-    )
-    frame["user_average_amount"] = frame["user_average_amount"].fillna(frame["amount"])
-    frame["user_median_amount"] = frame["user_median_amount"].fillna(frame["amount"])
-    frame["amount_vs_user_average"] = frame["amount"] / frame["user_average_amount"].clip(
-        lower=0.01
-    )
-    frame["hour"] = pd.to_datetime(frame["timestamp"]).dt.hour
-    frame["weekday"] = pd.to_datetime(frame["timestamp"]).dt.weekday
-    frame["new_merchant"] = (~frame.duplicated(["user_id", "merchant_id"])).astype(int)
-    frame["new_country"] = (~frame.duplicated(["user_id", "country"])).astype(int)
-    frame["new_device"] = (~frame.duplicated(["user_id", "device_id"])).astype(int)
-    frame[["new_merchant", "new_country", "new_device"]] = frame[
-        ["new_merchant", "new_country", "new_device"]
-    ].where(grouped.cumcount() > 0, 0)
-
-    frame["_row_id"] = range(len(frame))
-    ordered = frame.sort_values(["user_id", "timestamp"]).copy()
-    indexed = ordered.set_index("timestamp")
-    for name, window in (
-        ("transactions_last_5m", "5min"),
-        ("transactions_last_1h", "1h"),
-        ("transactions_last_24h", "24h"),
-    ):
-        values = (
-            indexed.groupby("user_id")["amount"].rolling(window, closed="left").count().to_numpy()
-        )
-        ordered[name] = np.nan_to_num(values, nan=0.0)
-        by_row = ordered.set_index("_row_id")[name]
-        frame[name] = frame["_row_id"].map(by_row).fillna(0)
-    return frame.drop(columns="_row_id")
+    """Replay each user in time order with the same feature calculator as live scoring."""
+    frame = frame.copy()
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="raise")
+    if frame["timestamp"].isna().any() or frame["transaction_id"].duplicated().any():
+        raise ValueError("Expected valid timestamps and unique transaction IDs")
+    frame = frame.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    fields = [
+        "transaction_id",
+        "user_id",
+        "merchant_id",
+        "timestamp",
+        "amount",
+        "merchant_category",
+        "country",
+        "device_id",
+        "ip_address",
+        "channel",
+    ]
+    # Keep the two synthetic novelty flags for diagnostics only.
+    columns = [*EXTENDED_COLUMNS, "new_country", "new_device"]
+    values = np.empty((len(frame), len(columns)), dtype=float)
+    window = timedelta(days=HISTORY_DAYS)
+    for _, group in frame[fields].groupby("user_id", sort=False, dropna=False):
+        history: deque[Transaction] = deque()
+        for index, *row in group.itertuples(name=None):
+            event = Transaction.model_validate(
+                dict(zip(fields, [str(row[0]), *row[1:]], strict=True))
+            )
+            boundary = event.timestamp - window
+            while history and history[0].timestamp < boundary:
+                history.popleft()
+            # calculate_features also excludes all peers at the current timestamp.
+            features = calculate_features(event, history).values
+            values[index] = [features[name] for name in columns]
+            history.append(event)
+    frame[columns] = values
+    return frame
 
 
 def main() -> None:
