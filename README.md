@@ -377,7 +377,7 @@ existing class balancing, undersampling and SMOTE strategies for logistic regres
    Report cost, block-only recall, precision, average precision (PR-AUC), Brier score,
    log loss and expected calibration error (ECE, 10 equal-width bins weighted by count).
    These are tuning estimates on the same rows used to choose thresholds. They exclude
-   business-rule escalations. The final 15% remains reserved for later evaluation.
+   business-rule escalations. Phase 8D evaluates the reserved final 15%.
 4. Archive the output directory with the source revision. The manifest records input
    hashes, split boundaries, source hashes, versions and MLflow run ID. CSV and JSON
    reports, a reliability plot, threshold probabilities and ten joblib bundles are
@@ -448,10 +448,59 @@ reference model with revised thresholds. Its raw-score counterpart tied on cost.
 The [81 scenarios](artifacts/phase8c/full/cost_sensitivity.csv) hold both policies fixed
 while crossing review costs 2/5/10, false-block costs 10/25/50, catch rates 60/80/95%
 and review caps 1/3/5%. All 81 showed lower cost within capacity. These estimates use
-the same window that selected the thresholds. The final test and promotion decision
-remain pending. Use the full-precision JSON values for replay.
+the same window that selected the thresholds. See Phase 8D for independent evaluation and registration. Use the full-precision JSON values for replay.
 
 ![Cost and block recall on the validation window](artifacts/phase8c/full/plots/cost_threshold.png)
+
+## Phase 8D — Frozen holdout evaluation (FD-808 and FD-809)
+
+The [final report](artifacts/phase8d/final_report.json) compares two policies on
+263,117 later transactions, including 2,330 frauds from September 3–30, 2018 UTC.
+Phase 8C froze both cutoffs before this evaluation. Both policies use the same
+full-profile, 10-feature sigmoid Random Forest. The reference is the offline Phase 8B
+grid policy. No deployed model or production alias was changed.
+
+| Test metric | Reference | Challenger |
+|---|---:|---:|
+| Expected cost (simulated units) | 91,681.20 | 90,438.65 |
+| Cost per 1,000 transactions | 348.44 | 343.72 |
+| Block recall | 28.58% | 29.01% |
+| Precision | 98.23% | 97.13% |
+| Blocked frauds | 666 | 676 |
+| False blocks | 12 | 20 |
+| Manual reviews | 40 | 90 |
+| Review rate including observable rules | 0.0152% | 0.0342% |
+| Expected fraud amount captured including reviews | 69.57% | 70.14% |
+| Average precision | 0.31837 | 0.31837 |
+
+Expected cost fell 1.36%. The 95% percentile intervals for challenger minus reference
+were −2,164.53 to −416.46 cost units and +0.208 to +0.692 percentage points of block
+recall. The paired bootstrap resampled 28 UTC dates with replacement 10,000 times
+(seed 42), using the same days for both policies and recomputing recall denominators.
+Intervals describe day-to-day variation in this simulated holdout. The recommendation
+uses point estimates. All [four checks](artifacts/phase8d/promotion_gates.json) passed,
+including the 5% review cap and maximum 0.01 drop in average precision.
+
+[Confusion matrices](artifacts/phase8d/confusion_matrix.png) ·
+[Precision–recall curve](artifacts/phase8d/precision_recall.png) ·
+[MLflow registration](artifacts/phase8d/registry.json)
+
+The isolated Phase 8 registry recorded fraud-detector version 1 as challenger.
+No champion existed there. The registration verification was resumed after normalizing
+numeric alias targets to strings. The holdout was scored once. The model and registry
+database remain local. The API-compatible bundle path is in the registration record.
+
+For a fresh reproduction, use trusted, verified Phase 8B outputs and the new full
+Phase 8C selection from the commands above. The evaluator accepts the recorded
+shared sigmoid Random Forest design only. Use a new output directory. Passing checks
+updates the challenger alias in the local Phase 8 store. Never tune against this report.
+
+```bash
+python -m pipelines.training.finalize \
+  --selection artifacts/phase8/full-policy/business_impact.json \
+  --output artifacts/phase8/full-evaluation
+python -m pytest tests/test_final_evaluation.py
+```
 
 ## Repository map
 

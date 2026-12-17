@@ -1,0 +1,11 @@
+{
+  "run_id": "7b96f55342c347dda16eab504cd5df89",
+  "tracking_uri": "sqlite:///mlruns/phase8.db",
+  "registered_version": "1",
+  "aliases_before": {},
+  "aliases_after": {
+    "challenger": "1"
+  },
+  "portable_sha256": "63157b91eec8c909ad8fdbc4bc957eb9727a77099ad445e7fa165fdd768ae896",
+  "portable_path": "artifacts/phase8/full-20261215T222120/phase8d-21ed33d5a495.joblib"
+}

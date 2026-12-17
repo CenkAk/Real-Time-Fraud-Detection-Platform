@@ -46,3 +46,16 @@ def test_rejects_failed_gates(field, value):
     assert all(gates(ref, candidate, 0.05).values())
     candidate[field] = value
     assert not all(gates(ref, candidate, 0.05).values())
+
+
+def test_registry_normalizes_numeric_alias_versions():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pipelines.training.finalize import registry_aliases
+
+    client = Mock()
+    client.search_registered_models.return_value = [
+        SimpleNamespace(name="fraud-detector", aliases={"challenger": 1, "champion": "2"})
+    ]
+    assert registry_aliases(client) == {"challenger": "1", "champion": "2"}

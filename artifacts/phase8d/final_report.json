@@ -1,0 +1,99 @@
+{
+  "model_version": "phase8d-21ed33d5a495",
+  "model": "baseline-random_forest-sigmoid",
+  "selection_sha256": "21ed33d5a49552b8e54137d8f493a50da84a490b5439590869958ebab9e7e315",
+  "data_sha256": "79df4577cdffb0fcd90769e5867e3a8df9866f7997ea245eca91b14e465a23a4",
+  "model_sha256": "2e070a177a7fe8f8d0e958dfd2a358040d4ab02605221f0877c1bf0b2d04c9bb",
+  "source_run": "dbbede9dabd249029e0bd14102154b5c",
+  "git_sha": "9c77003235fe0deff57d19b85244cda5823c2db8",
+  "rows": 263117,
+  "start": "2018-09-03 13:09:02+00:00",
+  "end": "2018-09-30 23:59:57+00:00",
+  "fraud_count": 2330,
+  "costs": {
+    "false_positive_cost": 25.0,
+    "review_cost": 5.0,
+    "review_catch_rate": 0.8,
+    "max_review_rate": 0.05
+  },
+  "reference": {
+    "precision": 0.9823008849557522,
+    "recall": 0.28583690987124466,
+    "f1": 0.4428191489361702,
+    "pr_auc": 0.3183710929428736,
+    "roc_auc": 0.6502520671540755,
+    "false_positive_rate": 4.601456360938237e-05,
+    "false_negative_rate": 0.7141630901287553,
+    "review_threshold": 0.05,
+    "block_threshold": 0.1,
+    "blocked_fraud": 666,
+    "reviewed_fraud": 19,
+    "block_recall": 0.28583690987124466,
+    "expected_recall": 0.29236051502145927,
+    "block_amount_recall": 0.6892268894007594,
+    "expected_amount_recall": 0.6957301301258813,
+    "review_rate": 0.00015202362447124283,
+    "block_rate": 0.002576800434787566,
+    "missed_loss": 90693.98999999999,
+    "review_residual": 487.2099999999998,
+    "false_block_cost": 300.0,
+    "investigation_cost": 200.0,
+    "expected_cost": 91681.2,
+    "cost_per_1000": 348.4427079968227,
+    "rules_review_rate": 0.00015202362447124283,
+    "rules_cost": 91681.2
+  },
+  "challenger": {
+    "precision": 0.9712643678160919,
+    "recall": 0.29012875536480687,
+    "f1": 0.4467944481163252,
+    "pr_auc": 0.3183710929428736,
+    "roc_auc": 0.6502520671540755,
+    "false_positive_rate": 7.669093934897061e-05,
+    "false_negative_rate": 0.7098712446351931,
+    "review_threshold": 0.02224435101843077,
+    "block_threshold": 0.06806003569354203,
+    "blocked_fraud": 676,
+    "reviewed_fraud": 23,
+    "block_recall": 0.29012875536480687,
+    "expected_recall": 0.29802575107296136,
+    "block_amount_recall": 0.6929244304433649,
+    "expected_amount_recall": 0.7013781228170934,
+    "review_rate": 0.00034205315506029635,
+    "block_rate": 0.0026452110657996255,
+    "missed_loss": 88855.32,
+    "review_residual": 633.3339999999998,
+    "false_block_cost": 500.0,
+    "investigation_cost": 450.0,
+    "expected_cost": 90438.65400000001,
+    "cost_per_1000": 343.72029933451665,
+    "rules_review_rate": 0.00034205315506029635,
+    "rules_cost": 90438.65400000001
+  },
+  "paired_bootstrap": {
+    "days": 28,
+    "draws": 10000,
+    "seed": 42,
+    "valid_recall_draws": 10000,
+    "cost_delta_95": [
+      -2164.5278499999995,
+      -416.4571500000003
+    ],
+    "recall_delta_95": [
+      0.002078094837656689,
+      0.006923409779316313
+    ]
+  },
+  "cost_delta": -1242.5459999999875,
+  "recall_delta": 0.0042918454935622075,
+  "decision": {
+    "checks": {
+      "strict_cost_reduction": true,
+      "block_recall_preserved": true,
+      "pr_auc": true,
+      "review_capacity": true
+    },
+    "promotion_recommended": true,
+    "automatic_promotion": false
+  }
+}

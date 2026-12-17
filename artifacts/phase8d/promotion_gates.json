@@ -1,0 +1,10 @@
+{
+  "checks": {
+    "strict_cost_reduction": true,
+    "block_recall_preserved": true,
+    "pr_auc": true,
+    "review_capacity": true
+  },
+  "promotion_recommended": true,
+  "automatic_promotion": false
+}

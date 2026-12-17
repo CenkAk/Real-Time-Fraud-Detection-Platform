@@ -231,6 +231,14 @@ def evaluate(out: Path, selection: Path) -> None:
     register(out, report, portable, model, example, contract)
 
 
+def registry_aliases(client: MlflowClient) -> dict[str, str]:
+    """MLflow SQL stores may return numeric alias targets and string model versions."""
+    for model in client.search_registered_models(filter_string="name = 'fraud-detector'"):
+        if model.name == "fraud-detector":
+            return {key: str(value) for key, value in model.aliases.items()}
+    return {}
+
+
 def register(
     out: Path,
     report: dict[str, Any],
@@ -244,17 +252,7 @@ def register(
         raise RuntimeError("Phase 8D requires MLflow tracking")
     client = MlflowClient(tracking_uri=TRACKING)
 
-    def aliases() -> dict[str, str]:
-        return next(
-            (
-                dict(m.aliases)
-                for m in client.search_registered_models()
-                if m.name == "fraud-detector"
-            ),
-            {},
-        )
-
-    before = aliases()
+    before = registry_aliases(client)
     registered = None
     with tracker.parent_run(report["model_version"]) as run:
         mlflow.log_artifacts(str(out), "evaluation")
@@ -274,9 +272,9 @@ def register(
                 report["challenger"],
                 contract,
             )
-            if registered is None or aliases().get("challenger") != registered:
+            if registered is None or registry_aliases(client).get("challenger") != registered:
                 raise RuntimeError("Challenger registration failed")
-        after = aliases()
+        after = registry_aliases(client)
         if before.get("champion") != after.get("champion") or (
             registered is None and before != after
         ):
