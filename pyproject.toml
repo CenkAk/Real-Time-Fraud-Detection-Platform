@@ -32,6 +32,7 @@ ml = [
   "imbalanced-learn>=0.12,<1",
   "mlflow>=2.16,<3",
   "matplotlib>=3.8,<4",
+  "PyYAML>=6,<7",
   "sqlalchemy<2.1",  # MLflow 2 uses pool APIs removed in 2.1
   "optuna>=4.2,<5",
   "shap>=0.46,<1",
@@ -84,5 +85,6 @@ module = [
   "shap.*",
   "sklearn.*",
   "xgboost.*",
+  "yaml.*",
 ]
 ignore_missing_imports = true

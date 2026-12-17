@@ -9,6 +9,7 @@ decision:
     transactions_last_5m: 8
     amount_vs_user_average: 8.0
 costs:
+  version: 1
   missed_fraud_uses_amount: true
   false_positive: 25.0
   manual_review: 5.0

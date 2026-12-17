@@ -404,6 +404,55 @@ and had the lowest Brier score. Its PR-AUC fell by 0.0067 against the refitted s
 reference. The same rows served for threshold tuning and comparison, so these differences
 require independent validation. No final test evaluation or alias change took place.
 
+## Phase 8C — Cost-aware threshold search (FD-806 and FD-807)
+
+Use the two verified Phase 8B comparison directories from the preceding commands.
+The analysis reads only the threshold predictions and matching feature rows. It never
+loads a serving model or updates a registry alias. Each output directory must be new.
+
+```bash
+python -m pipelines.training.business artifacts/phase8/demo --output artifacts/phase8/demo-policy
+python -m pipelines.training.business artifacts/phase8/full --output artifacts/phase8/full-policy
+python -m pytest tests/test_cost_policy.py
+```
+
+Pass `--cost-config configs/base.yaml` to specify the versioned cost assumptions.
+By default a missed fraud costs its amount, a false block costs 25 and a review costs
+5 with an assumed 80% catch rate. Compare against the 10-input sigmoid Random Forest
+refitted in each profile using its Phase 8B grid thresholds. These are offline references.
+
+The optimizer sorts each candidate's scores and scans cumulative counts and fraud
+amounts with a sliding minimum. Equal scores stay together. Ordered cutoffs can also
+fall in an empty gap to allow zero reviews. A candidate must preserve the number of
+blocked frauds, stay within 5% reviews including observable rule escalations, lose
+at most 0.01 average precision and reduce expected model-only cost. Ties favor higher
+average precision, then model identifier. Infeasible candidates are reported explicitly.
+
+[Demo results](artifacts/phase8c/demo/business_impact.json) and
+[full-profile results](artifacts/phase8c/full/business_impact.json) separate score-only
+decisions from replay with velocity and amount-ratio rules. The source lacks coordinates
+for travel rules. Label-derived device and country signals receive no credit.
+
+| Full validation, 175,412 transactions | Reference | Selected |
+|---|---:|---:|
+| Review / block thresholds (rounded) | 0.05 / 0.10 | 0.022244 / 0.068060 |
+| Expected cost | 63,731.82 | 61,780.58 |
+| Cost per 1,000 transactions | 363.33 | 352.20 |
+| Blocked frauds out of 1,581 | 473 | 480 |
+| Expected fraud amount captured including review | 70.81% | 71.88% |
+| False blocks | 10 | 14 |
+| Manual reviews | 18 | 71 |
+
+The [30-candidate search](artifacts/phase8c/full/threshold_analysis.csv) retained the
+reference model with revised thresholds. Its raw-score counterpart tied on cost.
+The [81 scenarios](artifacts/phase8c/full/cost_sensitivity.csv) hold both policies fixed
+while crossing review costs 2/5/10, false-block costs 10/25/50, catch rates 60/80/95%
+and review caps 1/3/5%. All 81 showed lower cost within capacity. These estimates use
+the same window that selected the thresholds. The final test and promotion decision
+remain pending. Use the full-precision JSON values for replay.
+
+![Cost and block recall on the validation window](artifacts/phase8c/full/plots/cost_threshold.png)
+
 ## Repository map
 
 ```text
