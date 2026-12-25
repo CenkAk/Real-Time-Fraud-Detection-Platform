@@ -1,16 +1,21 @@
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+import os
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi.concurrency import run_in_threadpool
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from apps.api.batching import BatchScorer
 from fraud_detection.config import get_settings
 from fraud_detection.database import (
     ConfirmedLabelRecord,
@@ -22,6 +27,7 @@ from fraud_detection.database import (
     create_session_factory,
     prediction_from_record,
     score_and_persist,
+    score_batch,
     transaction_from_record,
     upsert_label,
 )
@@ -39,7 +45,7 @@ from fraud_detection.domain import (
 )
 from fraud_detection.explainability import reason_code_explanation
 from fraud_detection.lifecycle import queue_retraining_job
-from fraud_detection.model import load_model
+from fraud_detection.model import ConcurrentScorer, SklearnModel, load_model
 from fraud_detection.observability import (
     ERRORS,
     HTTP_REQUEST_LATENCY,
@@ -53,8 +59,14 @@ from fraud_detection.observability import (
 logger = logging.getLogger(__name__)
 
 settings = get_settings()
-engine, SessionFactory = create_session_factory(settings.database_url)
-model = load_model(settings.model_path)
+engine, SessionFactory = create_session_factory(
+    settings.database_url,
+    pool_size=settings.api_db_pool_size,
+    max_overflow=settings.api_db_max_overflow,
+)
+model = load_model(settings.model_path, packed_forest=settings.packed_forest_enabled)
+if isinstance(model, SklearnModel) and model.batch_supported:
+    model = ConcurrentScorer(model)
 decision_engine = DecisionEngine(
     review_threshold=(
         model.review_threshold if settings.use_model_thresholds else settings.fraud_review_threshold
@@ -68,7 +80,22 @@ decision_engine = DecisionEngine(
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     configure_logging(settings.log_level)
-    yield
+    if (
+        settings.api_batch_size > 1
+        and engine.dialect.name == "postgresql"
+        and isinstance(model, ConcurrentScorer)
+    ):
+        batcher = BatchScorer(
+            _score_batch, _score_transaction, settings.api_batch_size, settings.api_batch_window_ms
+        )
+        app.state.scorer = batcher
+        try:
+            yield
+        finally:
+            del app.state.scorer
+            await batcher.close()
+    else:
+        yield
 
 
 app = FastAPI(
@@ -79,42 +106,54 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def observe_request(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]]
-) -> Response:
-    request_id = request.headers.get("x-request-id") or str(uuid4())
-    token = REQUEST_ID.set(request_id)
-    started = perf_counter()
-    status = 500
-    try:
-        response = await call_next(request)
-        status = response.status_code
-        response.headers["x-request-id"] = request_id
-        return response
-    except Exception as exc:
-        ERRORS.labels("api", type(exc).__name__).inc()
-        logger.exception(
-            "request_error",
-            extra={"method": request.method, "path": request.url.path},
-        )
-        raise
-    finally:
-        route = request.scope.get("route")
-        route_path = getattr(route, "path", request.url.path)
-        elapsed = perf_counter() - started
-        HTTP_REQUESTS.labels(request.method, route_path, str(status)).inc()
-        HTTP_REQUEST_LATENCY.labels(request.method, route_path).observe(elapsed)
-        logger.info(
-            "request_completed",
-            extra={
-                "method": request.method,
-                "route": route_path,
-                "status": status,
-                "duration_ms": elapsed * 1000,
-            },
-        )
-        REQUEST_ID.reset(token)
+class RequestObserver:
+    """Observe responses directly without a per-request streaming task and pipe."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = Headers(scope=scope).get("x-request-id") or str(uuid4())
+        token = REQUEST_ID.set(request_id)
+        started = perf_counter()
+        status = 500
+        method = scope["method"]
+
+        async def observe(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                MutableHeaders(scope=message)["x-request-id"] = request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, observe)
+        except Exception as exc:
+            ERRORS.labels("api", type(exc).__name__).inc()
+            logger.exception("request_error", extra={"method": method, "path": scope["path"]})
+            raise
+        finally:
+            route_path = getattr(scope.get("route"), "path", scope["path"])
+            elapsed = perf_counter() - started
+            HTTP_REQUESTS.labels(method, route_path, str(status)).inc()
+            HTTP_REQUEST_LATENCY.labels(method, route_path).observe(elapsed)
+            logger.info(
+                "request_completed",
+                extra={
+                    "method": method,
+                    "route": route_path,
+                    "status": status,
+                    "duration_ms": elapsed * 1000,
+                },
+            )
+            REQUEST_ID.reset(token)
+
+
+app.add_middleware(RequestObserver)
 
 
 def database_session() -> Iterator[Session]:
@@ -187,9 +226,8 @@ def _transaction_summary(
 
 
 @app.post("/transactions", response_model=Prediction)
-def create_transaction(
-    transaction: Transaction, session: Session = Depends(database_session)
-) -> Prediction:
+async def create_transaction(transaction: Transaction) -> Prediction:
+    batcher: BatchScorer | None = getattr(app.state, "scorer", None)
     logger.info(
         "transaction_received",
         extra={
@@ -197,32 +235,41 @@ def create_transaction(
             "request_id": str(transaction.request_id),
         },
     )
-    try:
-        with INFERENCE_LATENCY.time():
-            prediction = score_and_persist(session, transaction, model, decision_engine)
-            session.commit()
-        TRANSACTIONS.labels(prediction.decision.value).inc()
+    with INFERENCE_LATENCY.time():
+        if batcher is None:
+            prediction = await run_in_threadpool(_score_transaction, transaction)
+        else:
+            prediction = await batcher.submit(transaction)
+    TRANSACTIONS.labels(prediction.decision.value).inc()
+    logger.info(
+        "prediction_completed",
+        extra={
+            "transaction_id": prediction.transaction_id,
+            "decision": prediction.decision.value,
+            "model_version": prediction.model_version,
+            "processing_time_ms": prediction.processing_time_ms,
+        },
+    )
+    if prediction.decision != Decision.APPROVE:
         logger.info(
-            "prediction_completed",
+            "alert_created",
             extra={
                 "transaction_id": prediction.transaction_id,
                 "decision": prediction.decision.value,
-                "model_version": prediction.model_version,
-                "processing_time_ms": prediction.processing_time_ms,
             },
         )
-        if prediction.decision != Decision.APPROVE:
-            logger.info(
-                "alert_created",
-                extra={
-                    "transaction_id": prediction.transaction_id,
-                    "decision": prediction.decision.value,
-                },
-            )
-        return prediction
-    except Exception:
-        session.rollback()
-        raise
+    return prediction
+
+
+def _score_batch(transactions: list[Transaction]) -> list[Prediction]:
+    assert isinstance(model, ConcurrentScorer)
+    with SessionFactory.begin() as session:
+        return score_batch(session, transactions, model.model, decision_engine)
+
+
+def _score_transaction(transaction: Transaction) -> Prediction:
+    with SessionFactory.begin() as session:
+        return score_and_persist(session, transaction, model, decision_engine)
 
 
 @app.get("/transactions")
@@ -750,4 +797,8 @@ def health(session: Session = Depends(database_session)) -> dict[str, object]:
 
 @app.get("/metrics", include_in_schema=False)
 def metrics() -> Response:
+    if os.getenv("PROMETHEUS_MULTIPROC_DIR"):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)  # type: ignore[no-untyped-call]
+        return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

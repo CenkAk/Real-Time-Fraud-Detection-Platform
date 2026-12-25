@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from time import perf_counter
 
@@ -33,6 +34,12 @@ class ScoringService:
     def score_with_features(self, transaction: Transaction) -> ScoringResult:
         started = perf_counter()
         history = self.history.prior_transactions(transaction, days=HISTORY_DAYS)
+        features = self.features(transaction, history)
+        probability = self.model.predict_probability(features)
+        return self.finish(transaction, features, probability, started)
+
+    @staticmethod
+    def features(transaction: Transaction, history: Sequence[Transaction]) -> dict[str, float]:
         features = calculate_features(transaction, history).values
         logger.info(
             "features_generated",
@@ -43,7 +50,15 @@ class ScoringService:
                 "history_count": len(history),
             },
         )
-        probability = self.model.predict_probability(features)
+        return features
+
+    def finish(
+        self,
+        transaction: Transaction,
+        features: dict[str, float],
+        probability: float,
+        started: float,
+    ) -> ScoringResult:
         decision = self.decision_engine.decide(probability, features)
         return ScoringResult(
             prediction=Prediction(

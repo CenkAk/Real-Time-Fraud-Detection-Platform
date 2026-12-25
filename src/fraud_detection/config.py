@@ -10,8 +10,13 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
     database_url: str = "sqlite+pysqlite:///./fraud.db"
+    api_db_pool_size: int = Field(default=5, ge=1)
+    api_db_max_overflow: int = Field(default=10, ge=0)
+    api_batch_window_ms: int = Field(default=0, ge=0, le=20)
+    api_batch_size: int = Field(default=1, ge=1, le=64)
     kafka_bootstrap_servers: str = "localhost:19092"
     kafka_fetch_wait_ms: int = Field(default=500, ge=0, le=300000)
+    packed_forest_enabled: bool = False
     model_path: str = "artifacts/models/champion.joblib"
     mlflow_tracking_uri: str = "http://localhost:5000"
     fraud_review_threshold: float = Field(default=0.40, ge=0, le=1)

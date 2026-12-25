@@ -188,9 +188,8 @@ used by performance monitoring.
 The 2026-08-27 Phase 6 core acceptance run passed 33 backend unit/contract tests, 2 real-infrastructure
 Testcontainers tests (PostgreSQL and Redpanda), and 2 Playwright analyst-flow tests. Ruff, strict mypy,
 ESLint, TypeScript, both production image builds, and a clean-volume Compose bootstrap also passed.
-The complete 10/50/100-user and streaming benchmark matrix has not yet been published; latency and
-throughput therefore remain **Not measured**. Never copy the target p95 under 100 ms into a CV as if it
-were a result. The V1 release gate therefore remains conditional on publishing that matrix.
+The [Phase 7 matrix](#phase-7-matrix) covers all 18 runs. **V1 API latency failed**.
+None of the nine API runs met the p95 target of less than 100 ms.
 
 ### Phase 7A benchmark runbook (FD-701 and FD-702)
 
@@ -273,7 +272,7 @@ rejects predictions from a different model. Restart both processes after changin
 ```bash
 # Pipeline check only
 python -m benchmarks.run --expect-model "$EXPECTED" --level 10 --warmup 3 --measure 8 --repeats 1
-# Full matrix for a subsequent task only
+# Full matrix with the selected model
 python -m benchmarks.run --expect-model "$EXPECTED" --seed 42 --warmup 120 --measure 300 --repeats 3
 # After the last run, stop only the two processes launched above
 kill "$API_PID" "$WORKER_PID"
@@ -320,6 +319,118 @@ the full matrix. Both platforms use native Locust and the broker's published lis
   elapsed microseconds. Peak memory is the maximum sampled value within the window.
   Keep smoke results separate from the matrix and inspect errors, lag and missed sends
   before interpreting any latency percentiles.
+
+### Phase 7 matrix
+
+**18/18 valid runs, 0/9 API latency passes.** Single-host synthetic load on 2026-12-17,
+11:31–14:59 UTC (host clock), including queue recovery. These measurements do not
+establish production capacity or financial savings. No separate numeric streaming SLA
+was specified. Streaming sustained approximately 10 events/s. At 50 and 100 events/s
+input exceeded output and the queue grew in all six runs.
+
+Each cell shows the median of three run statistics [minimum–maximum]. API latency
+is HTTP completion time in milliseconds. Stream latency is end-to-end in seconds.
+Rates are successful requests/s or unique predictions/s. The last column uses the
+runner's HTTP failure or unresolved stream ID definition from the runbook above.
+
+| Load | p50 | p95 | p99 | Output/s | Error % |
+|---|---:|---:|---:|---:|---:|
+| API 10 users (ms) | 124.13 [120.74–127.74] | 218.57 [208.46–223.15] | 287.43 [272.81–290.51] | 39.64 [39.04–39.73] | 0.0000 [0.0000–0.0000] |
+| API 50 users (ms) | 1007.02 [1000.04–1036.45] | 1565.05 [1555.17–1612.14] | 2003.98 [2000.21–2032.49] | 43.68 [42.49–43.93] | 0.0076 [0.0000–0.0153] |
+| API 100 users (ms) | 2178.22 [2162.53–2195.67] | 2810.29 [2800.51–2856.36] | 3232.14 [3178.20–3265.74] | 43.10 [42.81–43.48] | 0.0230 [0.0156–0.0232] |
+| Stream 10/s (s) | 0.290 [0.289–0.290] | 0.519 [0.519–0.522] | 0.543 [0.542–0.545] | 10.00 [9.99–10.01] | 0.0000 [0.0000–0.0000] |
+| Stream 50/s (s) | 149.041 [149.035–155.276] | 203.909 [203.497–204.239] | 207.874 [207.862–208.796] | 28.13 [27.81–28.22] | 48.9800 [48.9333–49.3000] |
+| Stream 100/s (s) | 317.629 [295.288–319.735] | 339.051 [326.037–340.981] | 341.047 [329.222–342.631] | 28.90 [28.50–31.85] | 93.2167 [89.3033–93.7467] |
+
+**Streaming observation limits.** The high-load percentiles cover only the first
+receipts observed by the runner. They exclude much of the backlog and understate
+the full delay. At 100/s in run 2, only 68 of 8,549 window outputs were sent during
+measurement. The rest originated during warmup. Counts below are in repeat order.
+
+| Events/s | Target = sent per run | Sent and received in window | Received including drain | Missing after drain |
+|---|---:|---:|---:|---:|
+| 10 | 3000 | 2998 / 2997 / 2996 | 3000 / 3000 / 3000 | 0 / 0 / 0 |
+| 50 | 15000 | 5917 / 5817 / 5881 | 7660 / 7653 / 7605 | 7340 / 7347 / 7395 |
+| 100 | 30000 | 155 / 68 / 1239 | 2035 / 1876 / 3209 | 27965 / 28124 / 26791 |
+
+All nine runs had zero producer errors and zero observed duplicate predictions.
+104,962 measured IDs were unresolved at the runner cutoff. After final recovery,
+a read of the entire isolated prediction partition from offset zero matched **all
+144,000 measured stream IDs exactly once** with the expected model. Final broker
+lag and pending outbox were both zero. This check establishes eventual receipt
+on the broker only. It does not extend the runner's latency window.
+
+**API.** There were 11 HTTP 500s in 113,383 measured completions (0.0097%).
+Failures by repeat were 0/0/0 at 10 users, 0/1/2 at 50 and 3/3/2 at 100.
+The matrix API logged 15 user and 9 merchant primary-key conflicts including
+13 warmup failures. Investigate concurrent first writes. Output plateaued around
+43 successful requests/s as API concurrency rose from 50 to 100. For streaming,
+profile the single scorer's database operations, inference, synchronous commits
+and outbox publishing separately before attributing the bottleneck.
+
+**Resources per run.** Triples are repeats 1 / 2 / 3. CPU and memory cover the
+shared cgroup. Lag and outbox are sampled record counts, peak → last within the
+300 s window. The runner waits for recovery between runs.
+
+| Load | Mean CPU cores | Peak GiB | Consumer lag | Pending outbox |
+|---|---:|---:|---:|---:|
+| stream-10 | 0.50 / 0.50 / 0.50 | 4.53 / 4.53 / 4.52 | 5→0 / 6→0 / 5→0 | 3→0 / 3→0 / 3→0 |
+| stream-50 | 1.06 / 1.06 / 1.06 | 4.70 / 4.90 / 5.04 | 14126→14126 / 14425→14425 / 14068→14068 | 6→0 / 3→0 / 3→0 |
+| stream-100 | 1.13 / 1.13 / 1.15 | 4.84 / 5.09 / 5.33 | 38455→38455 / 38443→38443 / 37864→37864 | 3→0 / 6→0 / 6→0 |
+| api-10 | 1.59 / 1.62 / 1.61 | 5.68 / 5.78 / 5.90 | 65→0 / 17→0 / 19→0 | 20→0 / 6→0 / 6→0 |
+| api-50 | 1.60 / 1.59 / 1.59 | 6.01 / 6.11 / 6.22 | 19→5 / 21→0 / 21→18 | 8→0 / 6→2 / 10→6 |
+| api-100 | 1.59 / 1.59 / 1.59 | 6.40 / 6.56 / 6.65 | 20→14 / 21→0 / 21→0 | 6→0 / 8→2 / 10→0 |
+
+#### Reproduce this matrix
+
+- Clean revision `774deeb0d527d1ca01e2a17768407365714e0ebd`, AMD EPYC 9V74,
+  Debian 13 x86-64, Linux 6.18.64, 4 CPU quota, 32 GiB. Docker 29.9.2,
+  Compose 2.40.3, PostgreSQL 16.16 Alpine, Redpanda v24.2.18, one partition
+  per topic. Python 3.12.14, FastAPI 0.163.2, Uvicorn 0.57.0, Locust 2.48.0,
+  confluent-kafka 2.16.2, scikit-learn 1.10.0. One API, one worker, 5 ms fetch wait.
+- Phase 8D challenger `phase8d-21ed33d5a495` only. Supply the trusted file at
+  `artifacts/phase8/full-20261215T222120/phase8d-21ed33d5a495.joblib` separately.
+  SHA-256 `63157b91eec8c909ad8fdbc4bc957eb9727a77099ad445e7fa165fdd768ae896`
+  matched `artifacts/phase8d/registry.json`. The API reported bootstrap false,
+  review 0.02224435101843077 and block 0.06806003569354203. The worker and
+  observed predictions matched. No retraining or threshold changes.
+- Local export `artifacts/benchmarks/v1/phase7-774deeb.zip` (ignored by Git),
+  SHA-256 `d187cc181d7079f3a061d1aa9f8e8d4f413c012d97bcfe4cbb1963c068d81451`.
+  Inside, `artifacts/benchmarks/v1/results.csv` indexes each raw run directory.
+  The archive includes the JSON/JSONL and Locust files described above, prediction
+  ledger, model responses, service profiles, error extracts and launch/audit scripts.
+  Separate smoke (3 s warmup, 8 s measured) matched 80/80 stream IDs and 309/309
+  API completions, with nine API merchant conflicts during warmup. The first
+  smoke lag query used the external listener inside Docker. Rechecking on the
+  internal listener confirmed zero lag before the matrix.
+
+On a fresh host with the above checkout, trusted model and activated environment,
+set `ZIP` to the absolute export path. Extract only the scripts. The launcher
+requires unused Compose project names and ports 15432, 29092, 8100 and 9101.
+
+```bash
+v=artifacts/benchmarks/v1
+unzip "$ZIP" "$v/launch.sh" "$v/audit.py"
+bash "$v/launch.sh" smoke
+docker compose -p fd7smoke774deeb -f "$v/smoke/compose.yml" stop
+# Check smoke summaries, identities and final lag before continuing.
+bash "$v/launch.sh" matrix
+PYTHONPATH=. python "$v/audit.py"
+docker compose -p fd7matrix774deeb -f "$v/matrix/compose.yml" stop
+```
+
+The matrix launcher retains one fresh database and broker across all runs.
+It executes this loop after service startup and migrations.
+
+```bash
+for workload in stream api; do
+  for level in 10 50 100; do
+    python -m benchmarks.run --expect-model phase8d-21ed33d5a495 --seed 42 \
+      --api http://127.0.0.1:8100 --bootstrap 127.0.0.1:29092 \
+      --workload "$workload" --level "$level" --warmup 120 --measure 300 --repeats 3
+  done
+done
+```
 
 ## Phase 8A — Point-in-time training features
 

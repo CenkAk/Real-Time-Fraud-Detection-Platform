@@ -1,8 +1,12 @@
 import math
 import os
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
@@ -223,3 +227,35 @@ def test_manual_retraining_request_only_queues_a_job() -> None:
     assert response.json()["status"] == "QUEUED"
     assert response.json()["promotion_recommended"] is None
     assert any(row["job_id"] == response.json()["job_id"] for row in jobs.json())
+
+
+def test_metrics_aggregates_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    for count in (2, 3):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from prometheus_client import Counter; "
+                f"Counter('test_scored', 'Predictions').inc({count})",
+            ],
+            check=True,
+        )
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.get("/metrics")
+            assert response.status_code == 200
+            assert "test_scored_total 5.0" in response.text
+
+
+@pytest.mark.parametrize("key,value", [("API_DB_POOL_SIZE", "0"), ("API_DB_MAX_OVERFLOW", "-1")])
+def test_api_pool_requires_bounded_capacity(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    from pydantic import ValidationError
+
+    from fraud_detection.config import Settings
+
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValidationError, match=key.lower()):
+        Settings()
